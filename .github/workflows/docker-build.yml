@@ -1,0 +1,174 @@
+name: Daily Build & Publish Docker Image
+
+on:
+  schedule:
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+env:
+  TARGET_REPO: "PDFMathTranslate-next/PDFMathTranslate-next"
+  REGISTRY: ghcr.io
+
+jobs:
+  check-release:
+    name: Check Latest Release
+    runs-on: ubuntu-latest
+    outputs:
+      latest_tag: ${{ steps.get-tag.outputs.tag }}
+      should_build: ${{ steps.cache.outputs.cache-hit != 'true' }}
+    steps:
+      - name: Fetch Latest Release Tag
+        id: get-tag
+        run: |
+          TAG=$(curl -sL "https://api.github.com/repos/${{ env.TARGET_REPO }}/releases/latest" | jq -r .tag_name)
+          if [ -z "$TAG" ] || [ "$TAG" == "null" ]; then
+            echo "Error: Could not fetch latest release tag."
+            exit 1
+          fi
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+          echo "Latest release tag is $TAG"
+
+      - name: Check Cache for Latest Build
+        id: cache
+        uses: actions/cache/restore@v5
+        with:
+          path: built-tag.txt
+          key: build-state-${{ steps.get-tag.outputs.tag }}
+
+  build:
+    name: Build Docker Image
+    needs: check-release
+    if: needs.check-release.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout Target Repository
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.TARGET_REPO }}
+          ref: ${{ needs.check-release.outputs.latest_tag }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set lowercase image name
+        id: lowercase-name
+        run: |
+          IMAGE_NAME="${{ github.repository }}"
+          echo "image_name=${IMAGE_NAME,,}" >> $GITHUB_OUTPUT
+
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ steps.lowercase-name.outputs.image_name }}
+          flavor: |
+            suffix=-${{ matrix.arch }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.check-release.outputs.latest_tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.check-release.outputs.latest_tag }}
+            type=raw,value=latest
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ steps.lowercase-name.outputs.image_name }}:buildcache-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ steps.lowercase-name.outputs.image_name }}:buildcache-${{ matrix.arch }},mode=max,ignore-error=true
+
+  merge-manifests:
+    name: Merge Manifests
+    needs: [check-release, build]
+    if: always() && needs.check-release.result == 'success' && needs.check-release.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set lowercase image name
+        id: lowercase-name
+        run: |
+          IMAGE_NAME="${{ github.repository }}"
+          echo "image_name=${IMAGE_NAME,,}" >> $GITHUB_OUTPUT
+
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ steps.lowercase-name.outputs.image_name }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.check-release.outputs.latest_tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.check-release.outputs.latest_tag }}
+            type=raw,value=latest
+
+      - name: Create and Push Manifests
+        run: |
+          mapfile -t TAGS <<< "${{ steps.meta.outputs.tags }}"
+          
+          ANY_SUCCESS=false
+          for tag in "${TAGS[@]}"; do
+            tag="${tag//$'\r'/}"
+            if [ -z "$tag" ]; then continue; fi
+            echo "Processing tag: $tag"
+            
+            SOURCES=""
+            for arch in amd64 arm64; do
+              if docker buildx imagetools inspect "$tag-$arch" >/dev/null 2>&1; then
+                echo "Found $tag-$arch"
+                SOURCES="$SOURCES $tag-$arch"
+              else
+                echo "Not found: $tag-$arch"
+              fi
+            done
+            
+            if [ -n "$SOURCES" ]; then
+              echo "Creating manifest for $tag with sources: $SOURCES"
+              docker buildx imagetools create -t "$tag" $SOURCES
+              ANY_SUCCESS=true
+            else
+              echo "No sources found for $tag, skipping."
+            fi
+          done
+          
+          if [ "$ANY_SUCCESS" = false ]; then
+            echo "Failed to create any manifests. Both builds must have failed."
+            exit 1
+          fi
+
+      - name: Update Cache State
+        run: echo "${{ needs.check-release.outputs.latest_tag }}" > built-tag.txt
+
+      - name: Save Cache
+        uses: actions/cache/save@v4
+        with:
+          path: built-tag.txt
+          key: build-state-${{ needs.check-release.outputs.latest_tag }}
